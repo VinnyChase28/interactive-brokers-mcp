@@ -110,6 +110,80 @@ export const ForgetFlexQueryZodShape = {
   queryId: z.string()
 };
 
+export const SimulationGetRiskRulesZodShape = {
+  confirm: z.literal(true),
+};
+
+export const SimulationPlanTradeZodShape = {
+  symbol: z.string(),
+  action: z.enum(["BUY", "SELL"]).default("BUY"),
+  entryPrice: z.number().positive(),
+  stopPrice: z.number().positive(),
+  targetPrice: z.number().positive(),
+  quantity: IntegerOrStringIntegerZod.optional(),
+  exchange: z.string().optional(),
+  setup: z.string().optional(),
+  notes: z.string().optional(),
+};
+
+export const SimulationPlaceOrderZodShape = {
+  symbol: z.string(),
+  action: z.enum(["BUY", "SELL"]).default("BUY"),
+  orderType: z.enum(["MKT", "LMT", "STP"]).default("MKT"),
+  quantity: IntegerOrStringIntegerZod.optional(),
+  price: z.number().positive().optional(),
+  stopPrice: z.number().positive(),
+  targetPrice: z.number().positive(),
+  exchange: z.string().optional(),
+  setup: z.string().optional(),
+  notes: z.string().optional(),
+};
+
+export const SimulationClosePositionZodShape = {
+  tradeId: z.string(),
+  exitPrice: z.number().positive(),
+  reason: z.enum(["closed_manual", "closed_stop", "closed_target"]).optional(),
+};
+
+export const SimulationMarkStopsZodShape = {
+  marks: z.record(z.string(), z.number()).optional(),
+  refreshFromMarket: z.boolean().optional(),
+};
+
+export const SimulationSessionSummaryZodShape = {
+  refreshFromMarket: z.boolean().optional(),
+};
+
+export const SimulationResetSessionZodShape = {
+  confirm: z.literal(true),
+};
+
+export const SimulationPerformanceHistoryZodShape = {
+  limit: z.number().int().positive().optional(),
+};
+
+export const SimulationListStrategiesZodShape = {
+  category: z
+    .enum([
+      "trend",
+      "mean_reversion",
+      "liquidity_traps",
+      "scalping",
+      "news_reaction",
+      "psychological",
+      "options_context",
+      "extended_hours",
+    ])
+    .optional(),
+  direction: z.enum(["long", "short", "either"]).optional(),
+  smallAccountFit: z.enum(["high", "medium", "low"]).optional(),
+  dataRequirement: z.string().optional(),
+};
+
+export const SimulationGetStrategyZodShape = {
+  id: z.string(),
+};
+
 // Full Zod Schemas (for validation if needed)
 const AuthenticateZodSchema = z.object(AuthenticateZodShape);
 
@@ -172,3 +246,28 @@ export type DeleteAlertInput = z.infer<typeof DeleteAlertZodSchema>;
 export type GetFlexQueryInput = z.infer<typeof GetFlexQueryZodSchema>;
 export type ListFlexQueriesInput = z.infer<typeof ListFlexQueriesZodSchema>;
 export type ForgetFlexQueryInput = z.infer<typeof ForgetFlexQueryZodSchema>;
+
+const SimulationPlanTradeZodSchema = z.object(SimulationPlanTradeZodShape);
+const SimulationPlaceOrderZodSchema = z.object(SimulationPlaceOrderZodShape);
+const SimulationClosePositionZodSchema = z.object(SimulationClosePositionZodShape);
+const SimulationMarkStopsZodSchema = z.object(SimulationMarkStopsZodShape);
+const SimulationSessionSummaryZodSchema = z.object(SimulationSessionSummaryZodShape);
+
+export type SimulationPlanTradeInput = z.infer<typeof SimulationPlanTradeZodSchema>;
+export type SimulationPlaceOrderInput = z.infer<typeof SimulationPlaceOrderZodSchema>;
+export type SimulationClosePositionInput = z.infer<typeof SimulationClosePositionZodSchema>;
+export type SimulationMarkStopsInput = z.infer<typeof SimulationMarkStopsZodSchema>;
+export type SimulationSessionSummaryInput = z.infer<typeof SimulationSessionSummaryZodSchema>;
+
+const SimulationListStrategiesZodSchema = z.object(SimulationListStrategiesZodShape);
+const SimulationGetStrategyZodSchema = z.object(SimulationGetStrategyZodShape);
+
+export type SimulationListStrategiesInput = z.infer<
+  typeof SimulationListStrategiesZodSchema
+>;
+export type SimulationGetStrategyInput = z.infer<typeof SimulationGetStrategyZodSchema>;
+
+const SimulationPerformanceHistoryZodSchema = z.object(SimulationPerformanceHistoryZodShape);
+export type SimulationPerformanceHistoryInput = z.infer<
+  typeof SimulationPerformanceHistoryZodSchema
+>;

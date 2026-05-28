@@ -186,6 +186,11 @@ export class IBClient {
   private maxAuthAttempts = 3;
   private tickleInterval?: NodeJS.Timeout;
   private tickleIntervalMs = 30000; // 30 seconds (well within 1/sec rate limit)
+  private tickleFailureStreak = 0;
+  private tickleMaxConsecutiveFailures = Math.max(
+    1,
+    parseInt(process.env.IB_TICKLER_MAX_CONSECUTIVE_FAILURES || "5", 10),
+  );
   private sessionCookieHeader?: string;
   private runtimeDir = path.join(__dirname, "../ib-gateway/.runtime");
   private ticklerJsonPath = path.join(this.runtimeDir, "tickler-session.json");
@@ -342,10 +347,11 @@ export class IBClient {
       this.isAuthenticated = authenticated;
       
       if (authenticated) {
-        this.authAttempts = 0; // Reset auth attempts on successful check
-        this.startTickle(); // Start session maintenance
+        this.authAttempts = 0;
+        this.tickleFailureStreak = 0;
+        this.startTickle();
       } else {
-        this.stopTickle(); // Stop tickle if not authenticated
+        this.stopTickle();
       }
       
       return authenticated;
@@ -376,21 +382,32 @@ export class IBClient {
 
       const authStatus = response.data?.iserver?.authStatus;
       if (authStatus && !this.isStatusAuthenticated(authStatus)) {
-        this.isAuthenticated = false;
-        this.stopTickle();
-        Logger.warn("[TICKLE] Tickle returned unauthenticated status:", authStatus);
+        this.registerTickleFailure("unauthenticated tickle authStatus");
         return;
       }
 
+      this.tickleFailureStreak = 0;
       Logger.log("[TICKLE] Session maintenance ping sent successfully");
     } catch (error) {
       Logger.warn("[TICKLE] Failed to send session maintenance ping:", error);
-      // If tickle fails, check authentication status
       const isAuth = await this.checkAuthenticationStatus();
       if (!isAuth) {
-        Logger.warn("[TICKLE] Session expired, stopping tickle interval");
-        this.stopTickle();
+        this.registerTickleFailure("auth status check failed after tickle error");
+      } else {
+        this.tickleFailureStreak = 0;
       }
+    }
+  }
+
+  private registerTickleFailure(reason: string): void {
+    this.tickleFailureStreak += 1;
+    Logger.warn(
+      `[TICKLE] Failure ${this.tickleFailureStreak}/${this.tickleMaxConsecutiveFailures}: ${reason}`,
+    );
+    if (this.tickleFailureStreak >= this.tickleMaxConsecutiveFailures) {
+      this.isAuthenticated = false;
+      this.stopTickle();
+      Logger.warn("[TICKLE] Stopping in-process tickle after repeated failures");
     }
   }
 
@@ -398,21 +415,26 @@ export class IBClient {
    * Start automatic session maintenance
    */
   private startTickle(): void {
-    if (this.tickleInterval) {
-      return; // Already running
+    if (!this.tickleInterval) {
+      Logger.log(`[TICKLE] Starting automatic session maintenance (interval: ${this.tickleIntervalMs}ms)`);
+      this.tickleInterval = setInterval(() => {
+        this.tickle();
+      }, this.tickleIntervalMs);
     }
-    
-    Logger.log(`[TICKLE] Starting automatic session maintenance (interval: ${this.tickleIntervalMs}ms)`);
-    this.tickleInterval = setInterval(() => {
-      this.tickle();
-    }, this.tickleIntervalMs);
 
-    // Spawn Durable Persistent Session Tickler
     try {
       this.spawnDurableTickler();
     } catch (error) {
       Logger.error("[TICKLE] Failed to spawn durable background tickler:", error);
     }
+  }
+
+  /**
+   * On MCP startup: if Gateway already has a session, restart durable tickler (handles stale PID files).
+   */
+  async refreshSessionMaintenanceOnStartup(): Promise<boolean> {
+    Logger.log("[TICKLE] Startup session maintenance check...");
+    return this.checkAuthenticationStatus();
   }
 
   /**
@@ -476,7 +498,8 @@ export class IBClient {
         env: {
           ...process.env,
           [TICKLER_COOKIE_ENV]: this.sessionCookieHeader || "",
-        }
+          IB_TICKLER_MAX_CONSECUTIVE_FAILURES: String(this.tickleMaxConsecutiveFailures),
+        },
       }
     );
 

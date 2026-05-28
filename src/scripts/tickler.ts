@@ -6,6 +6,10 @@ const args = process.argv.slice(2);
 const host = args[0] || "127.0.0.1";
 const port = Number(args[1]) || 5000;
 const sessionCookieHeader = process.env.IB_TICKLER_COOKIE_HEADER || "";
+const maxConsecutiveFailures = Math.max(
+  1,
+  parseInt(process.env.IB_TICKLER_MAX_CONSECUTIVE_FAILURES || "5", 10),
+);
 
 const baseUrl = `https://${host}:${port}/v1/api`;
 
@@ -31,7 +35,6 @@ function isStatusAuthenticated(status: unknown): boolean {
 
 async function checkAndTickle(): Promise<boolean> {
   try {
-    // 1. Send tickle request
     const tickleResponse = await client.post("/tickle").catch(async (error) => {
       if (error?.response?.status === 404 || error?.response?.status === 405) {
         return client.get("/tickle");
@@ -39,54 +42,74 @@ async function checkAndTickle(): Promise<boolean> {
       throw error;
     });
 
-    // Check authStatus within tickle response
     const authStatus = tickleResponse.data?.iserver?.authStatus;
     if (authStatus && !isStatusAuthenticated(authStatus)) {
-      console.log(`[TICKLER] Tickle returned unauthenticated status. Self-terminating.`);
+      console.log(`[TICKLER] Tickle returned unauthenticated status.`);
       return false;
     }
 
-    // 2. Perform an explicit status verification check as well
     const statusResponse = await client.get("/iserver/auth/status");
     if (!isStatusAuthenticated(statusResponse.data)) {
-      console.log(`[TICKLER] Auth status check returned unauthenticated. Self-terminating.`);
+      console.log(`[TICKLER] Auth status check returned unauthenticated.`);
       return false;
     }
 
-    console.log(`[TICKLER] Tickle & authentication verified successfully`);
     return true;
   } catch (error: unknown) {
     const err = error as { message?: string; response?: { status?: number } };
-    console.error(`[TICKLER] Connection/request error:`, err?.message || String(error));
-    // If it's a 401 unauthenticated error, self-terminate
-    if (err?.response?.status === 401) {
-      console.log(`[TICKLER] HTTP 401 Unauthorized encountered. Self-terminating.`);
-      return false;
-    }
-    // For network errors or an unreachable gateway, self-terminate and let the main process recreate us after re-authentication.
-    console.log(`[TICKLER] Gateway unreachable or network error. Self-terminating.`);
+    const status = err?.response?.status;
+    console.error(
+      `[TICKLER] Connection/request error (${status ?? "no-status"}):`,
+      err?.message || String(error),
+    );
     return false;
   }
 }
 
-async function run() {
-  console.log(`[TICKLER] Persistent session tickler started for ${host}:${port} (PID: ${process.pid})`);
-  
-  // Tickle immediately on start
+let consecutiveFailures = 0;
+
+function recordFailure(): void {
+  consecutiveFailures += 1;
+  console.log(
+    `[TICKLER] Consecutive failure ${consecutiveFailures}/${maxConsecutiveFailures} (will exit at limit)`,
+  );
+}
+
+function recordSuccess(): void {
+  if (consecutiveFailures > 0) {
+    console.log(`[TICKLER] Session healthy again after ${consecutiveFailures} failure(s)`);
+  }
+  consecutiveFailures = 0;
+}
+
+async function tickleOnce(): Promise<void> {
   const ok = await checkAndTickle();
-  if (!ok) {
+  if (ok) {
+    recordSuccess();
+    return;
+  }
+  recordFailure();
+  if (consecutiveFailures >= maxConsecutiveFailures) {
+    console.log(`[TICKLER] Max consecutive failures reached. Exiting tickler.`);
     process.exit(0);
   }
+}
 
-  // Interval of 30 seconds
+async function run() {
+  console.log(
+    `[TICKLER] Started for ${host}:${port} (PID: ${process.pid}, maxFailures=${maxConsecutiveFailures})`,
+  );
+
+  await tickleOnce();
+
   const interval = setInterval(async () => {
-    const stillOk = await checkAndTickle();
-    if (!stillOk) {
-      clearInterval(interval);
-      console.log(`[TICKLER] Terminating ticker loop.`);
-      process.exit(0);
-    }
+    await tickleOnce();
   }, 30000);
+
+  process.on("SIGTERM", () => {
+    clearInterval(interval);
+    process.exit(0);
+  });
 }
 
 run().catch((err) => {

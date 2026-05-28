@@ -27,4 +27,21 @@ export const config = {
   // Flex Query configuration
   IB_FLEX_TOKEN: process.env.IB_FLEX_TOKEN || "",
 
+  IB_SIM_ACCOUNT_EQUITY: process.env.IB_SIM_ACCOUNT_EQUITY
+    ? parseFloat(process.env.IB_SIM_ACCOUNT_EQUITY)
+    : 3500,
+  IB_SIM_DATA_DIR: process.env.IB_SIM_DATA_DIR || "",
+  IB_SIM_TIMEZONE: process.env.IB_SIM_TIMEZONE || "America/New_York",
+  IB_SIM_LEARNING_MODE: process.env.IB_SIM_LEARNING_MODE === "true",
+  IB_SIM_MAX_TRADES_PER_DAY: process.env.IB_SIM_MAX_TRADES_PER_DAY
+    ? parseInt(process.env.IB_SIM_MAX_TRADES_PER_DAY, 10)
+    : undefined,
+  IB_SIM_MAX_CONCURRENT_POSITIONS: process.env.IB_SIM_MAX_CONCURRENT_POSITIONS
+    ? parseInt(process.env.IB_SIM_MAX_CONCURRENT_POSITIONS, 10)
+    : undefined,
+
+  IB_TICKLER_MAX_CONSECUTIVE_FAILURES: process.env.IB_TICKLER_MAX_CONSECUTIVE_FAILURES
+    ? parseInt(process.env.IB_TICKLER_MAX_CONSECUTIVE_FAILURES, 10)
+    : 5,
+
 };

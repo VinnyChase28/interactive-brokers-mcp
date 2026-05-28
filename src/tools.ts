@@ -17,7 +17,17 @@ import {
   DeleteAlertZodShape,
   GetFlexQueryZodShape,
   ListFlexQueriesZodShape,
-  ForgetFlexQueryZodShape
+  ForgetFlexQueryZodShape,
+  SimulationGetRiskRulesZodShape,
+  SimulationPlanTradeZodShape,
+  SimulationPlaceOrderZodShape,
+  SimulationClosePositionZodShape,
+  SimulationMarkStopsZodShape,
+  SimulationSessionSummaryZodShape,
+  SimulationResetSessionZodShape,
+  SimulationListStrategiesZodShape,
+  SimulationGetStrategyZodShape,
+  SimulationPerformanceHistoryZodShape,
 } from "./tool-definitions.js";
 
 export function registerTools(
@@ -148,6 +158,76 @@ export function registerTools(
       async (args) => await handlers.deleteAlert(args)
     );
   }
+
+  server.tool(
+    "simulation_list_strategies",
+    "List day-trading strategy playbooks (catalog v1). Filter by category, direction, smallAccountFit, or dataRequirement. Usage: `{}` or `{ \"category\": \"trend\", \"smallAccountFit\": \"high\" }`.",
+    SimulationListStrategiesZodShape,
+    async (args) => await handlers.simulationListStrategies(args),
+  );
+
+  server.tool(
+    "simulation_get_strategy",
+    "Full playbook for one strategy id. Usage: `{ \"id\": \"vwap_bounce_smart\" }`. Use before simulation_plan_trade.",
+    SimulationGetStrategyZodShape,
+    async (args) => await handlers.simulationGetStrategy(args),
+  );
+
+  server.tool(
+    "simulation_get_risk_rules",
+    "Small-account day-trading risk rules and defaults (1% per trade, 3% daily cap, 2:1 R:R). No real orders. Usage: `{ \"confirm\": true }`.",
+    SimulationGetRiskRulesZodShape,
+    async () => await handlers.simulationGetRiskRules(),
+  );
+
+  server.tool(
+    "simulation_plan_trade",
+    "Validate position size and R:R before a simulated trade. Optional setup = catalog id (see simulation_get_strategy). Usage: `{ \"symbol\":\"AAPL\",\"action\":\"BUY\",\"entryPrice\":190,\"stopPrice\":188,\"targetPrice\":194,\"setup\":\"vwap_reclaim\" }`.",
+    SimulationPlanTradeZodShape,
+    async (args) => await handlers.simulationPlanTrade(args),
+  );
+
+  server.tool(
+    "simulation_place_order",
+    "Simulated IBKR-shaped fill (no live order). setup = catalog id. Requires price (entry), stopPrice, targetPrice. Usage: `{ \"symbol\":\"AAPL\",\"action\":\"BUY\",\"orderType\":\"MKT\",\"price\":190,\"stopPrice\":188,\"targetPrice\":194,\"setup\":\"hod_continuation\" }`.",
+    SimulationPlaceOrderZodShape,
+    async (args) => await handlers.simulationPlaceOrder(args),
+  );
+
+  server.tool(
+    "simulation_close_position",
+    "Close a simulated trade at an exit price. Usage: `{ \"tradeId\":\"<uuid>\",\"exitPrice\":191.5 }`.",
+    SimulationClosePositionZodShape,
+    async (args) => await handlers.simulationClosePosition(args),
+  );
+
+  server.tool(
+    "simulation_mark_stops",
+    "Apply last prices to open sim trades; auto-close at stop or target. Usage: `{ \"marks\": { \"AAPL\": 191.2 } }` or `{}` to refresh from market data.",
+    SimulationMarkStopsZodShape,
+    async (args) => await handlers.simulationMarkStops(args),
+  );
+
+  server.tool(
+    "simulation_session_summary",
+    "End-of-day review: realized + unrealized PnL, win rate, would-you-have-made-money. Usage: `{}` or `{ \"refreshFromMarket\": true }`.",
+    SimulationSessionSummaryZodShape,
+    async (args) => await handlers.simulationSessionSummary(args),
+  );
+
+  server.tool(
+    "simulation_reset_session",
+    "Clear today's simulated trades (new paper session). Usage: `{ \"confirm\": true }`.",
+    SimulationResetSessionZodShape,
+    async () => await handlers.simulationResetSession(),
+  );
+
+  server.tool(
+    "simulation_performance_history",
+    "Win/loss stats across all closed sim trades (trade-journal.jsonl). Usage: `{}` or `{ \"limit\": 200 }`.",
+    SimulationPerformanceHistoryZodShape,
+    async (args) => await handlers.simulationPerformanceHistory(args),
+  );
 
   // Register Flex Query tools (only if token is configured)
   if (userConfig?.IB_FLEX_TOKEN) {

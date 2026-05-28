@@ -1,3 +1,5 @@
+import os from "os";
+import path from "path";
 import { IBClient } from "./ib-client.js";
 import { IBGatewayManager } from "./gateway-manager.js";
 import { HeadlessAuthenticator, HeadlessAuthConfig } from "./headless-auth.js";
@@ -5,6 +7,21 @@ import open from "open";
 import { Logger } from "./logger.js";
 import { FlexQueryClient } from "./flex-query-client.js";
 import { FlexQueryStorage } from "./flex-query-storage.js";
+import {
+  SMALL_ACCOUNT_STRATEGY_NOTES,
+  maxDailyLossDollars,
+  maxRiskPerTradeDollars,
+  resolveRiskProfileFromEnv,
+} from "./simulation/risk-profile.js";
+import {
+  CATALOG_VERSION,
+  STRATEGY_DISCLAIMER,
+  getCategorySummary,
+  getStrategy,
+  getAllStrategies,
+  listStrategies,
+} from "./simulation/strategy-catalog.js";
+import { TradeSimulator } from "./simulation/trade-simulator.js";
 import {
   AuthenticateInput,
   GetAccountInfoInput,
@@ -21,6 +38,14 @@ import {
   GetFlexQueryInput,
   ListFlexQueriesInput,
   ForgetFlexQueryInput,
+  SimulationPlanTradeInput,
+  SimulationPlaceOrderInput,
+  SimulationClosePositionInput,
+  SimulationMarkStopsInput,
+  SimulationSessionSummaryInput,
+  SimulationListStrategiesInput,
+  SimulationGetStrategyInput,
+  SimulationPerformanceHistoryInput,
 } from "./tool-definitions.js";
 
 export interface ToolHandlerContext {
@@ -56,6 +81,7 @@ const DEFAULT_AUTH_CHECK_AGAIN_SECONDS = 10;
 
 export class ToolHandlers {
   private context: ToolHandlerContext;
+  private tradeSimulator?: TradeSimulator;
 
   constructor(context: ToolHandlerContext) {
     this.context = context;
@@ -1209,5 +1235,251 @@ export class ToolHandlers {
         ],
       };
     }
+  }
+
+  private getTradeSimulator(): TradeSimulator {
+    if (!this.tradeSimulator) {
+      const home = process.env.HOME || os.homedir();
+      const dataDir =
+        this.context.config.IB_SIM_DATA_DIR ||
+        path.join(home, ".interactive-brokers-mcp", "simulations");
+      this.tradeSimulator = new TradeSimulator({
+        dataDir,
+        profile: resolveRiskProfileFromEnv(this.context.config),
+        timezone: this.context.config.IB_SIM_TIMEZONE,
+      });
+    }
+    return this.tradeSimulator;
+  }
+
+  private parseQuoteLast(marketData: unknown): number | undefined {
+    const row = Array.isArray(marketData)
+      ? marketData[0]
+      : (marketData as { marketData?: unknown[] })?.marketData?.[0];
+    if (!row || typeof row !== "object") {
+      return undefined;
+    }
+    const last = (row as Record<string, unknown>)["31"];
+    if (last === undefined || last === null || last === "") {
+      return undefined;
+    }
+    return Number(last);
+  }
+
+  private async fetchMarksForOpenSymbols(
+    symbols: string[],
+  ): Promise<Record<string, number>> {
+    const marks: Record<string, number> = {};
+    for (const symbol of symbols) {
+      try {
+        const data = await this.context.ibClient.getMarketData(symbol);
+        const last =
+          this.parseQuoteLast(data?.marketData) ??
+          this.parseQuoteLast(data?.quotes);
+        if (last !== undefined && !Number.isNaN(last)) {
+          marks[symbol.toUpperCase()] = last;
+        }
+      } catch (error) {
+        Logger.warn(`[SIM] Could not mark ${symbol}: ${error}`);
+      }
+    }
+    return marks;
+  }
+
+  async simulationListStrategies(
+    input: SimulationListStrategiesInput,
+  ): Promise<ToolHandlerResult> {
+    const strategies = listStrategies({
+      category: input.category,
+      direction: input.direction,
+      smallAccountFit: input.smallAccountFit,
+      dataRequirement: input.dataRequirement,
+    });
+    return this.jsonResult({
+      disclaimer: STRATEGY_DISCLAIMER,
+      catalogVersion: CATALOG_VERSION,
+      count: strategies.length,
+      strategies,
+    });
+  }
+
+  async simulationGetStrategy(
+    input: SimulationGetStrategyInput,
+  ): Promise<ToolHandlerResult> {
+    const strategy = getStrategy(input.id);
+    if (!strategy) {
+      return this.jsonResult({
+        error: `Strategy not found: ${input.id}`,
+        hint: "Use simulation_list_strategies to browse ids.",
+      });
+    }
+    return this.jsonResult({
+      disclaimer: STRATEGY_DISCLAIMER,
+      strategy,
+    });
+  }
+
+  async simulationGetRiskRules(): Promise<ToolHandlerResult> {
+    const sim = this.getTradeSimulator();
+    const profile = sim.getRiskProfile();
+    return this.jsonResult({
+      riskProfile: profile,
+      maxRiskPerTradeUsd: maxRiskPerTradeDollars(profile),
+      maxDailyLossUsd: maxDailyLossDollars(profile),
+      catalogVersion: CATALOG_VERSION,
+      strategyCount: getAllStrategies().length,
+      categories: getCategorySummary(),
+      recommendedSetupIds: SMALL_ACCOUNT_STRATEGY_NOTES.recommendedSetupIds,
+      strategyNotes: SMALL_ACCOUNT_STRATEGY_NOTES,
+      sessionFile: sim.getSessionFilePath(),
+      catalogTools: SMALL_ACCOUNT_STRATEGY_NOTES.catalogTools,
+    });
+  }
+
+  async simulationPlanTrade(
+    input: SimulationPlanTradeInput,
+  ): Promise<ToolHandlerResult> {
+    const sim = this.getTradeSimulator();
+    const plan = sim.planTrade({
+      symbol: input.symbol,
+      action: input.action,
+      entryPrice: input.entryPrice,
+      stopPrice: input.stopPrice,
+      targetPrice: input.targetPrice,
+      quantity: input.quantity,
+      exchange: input.exchange,
+      setup: input.setup,
+      notes: input.notes,
+    });
+    return this.jsonResult({ plan });
+  }
+
+  async simulationPlaceOrder(
+    input: SimulationPlaceOrderInput,
+  ): Promise<ToolHandlerResult> {
+    const entryPrice = input.price;
+    if (entryPrice === undefined) {
+      return this.jsonResult({
+        error:
+          "Provide price as the simulated entry/fill (required for paper simulation; mirrors IBKR limit/mark fill price).",
+      });
+    }
+
+    const sim = this.getTradeSimulator();
+    const result = sim.placeSimulatedOrder({
+      symbol: input.symbol,
+      action: input.action,
+      entryPrice,
+      stopPrice: input.stopPrice,
+      targetPrice: input.targetPrice,
+      quantity: input.quantity,
+      exchange: input.exchange,
+      setup: input.setup,
+      notes: input.notes,
+      orderType: input.orderType,
+    });
+
+    if (!result.plan.approved) {
+      return this.jsonResult({
+        simulated: true,
+        filled: false,
+        plan: result.plan,
+      });
+    }
+
+    return this.jsonResult({
+      simulated: true,
+      filled: true,
+      plan: result.plan,
+      order: result.order,
+      trade: result.trade,
+    });
+  }
+
+  async simulationClosePosition(
+    input: SimulationClosePositionInput,
+  ): Promise<ToolHandlerResult> {
+    try {
+      const sim = this.getTradeSimulator();
+      const trade = sim.closePosition(
+        input.tradeId,
+        input.exitPrice,
+        input.reason ?? "closed_manual",
+      );
+      return this.jsonResult({ trade });
+    } catch (error) {
+      return this.jsonResult({ error: this.formatError(error) });
+    }
+  }
+
+  async simulationMarkStops(
+    input: SimulationMarkStopsInput,
+  ): Promise<ToolHandlerResult> {
+    const sim = this.getTradeSimulator();
+    const summaryBefore = sim.getSessionSummary();
+    const open = (summaryBefore.trades as { symbol: string; status: string }[]).filter(
+      (t) => t.status === "open",
+    );
+
+    let marks = input.marks ?? {};
+    const shouldRefresh =
+      open.length > 0 &&
+      (input.refreshFromMarket === true ||
+        Object.keys(marks).length === 0);
+    if (shouldRefresh) {
+      await this.ensureGatewayReady();
+      const fetched = await this.fetchMarksForOpenSymbols(
+        open.map((t) => t.symbol),
+      );
+      marks = { ...fetched, ...marks };
+    }
+
+    const { updated, closed } = sim.markToMarket(marks);
+    return this.jsonResult({
+      marksUsed: marks,
+      stillOpen: updated,
+      autoClosed: closed,
+      session: sim.getSessionSummary(marks),
+    });
+  }
+
+  async simulationSessionSummary(
+    input: SimulationSessionSummaryInput,
+  ): Promise<ToolHandlerResult> {
+    const sim = this.getTradeSimulator();
+    let marks: Record<string, number> | undefined;
+
+    if (input.refreshFromMarket === true) {
+      const partial = sim.getSessionSummary();
+      const open = (partial.trades as { symbol: string; status: string }[]).filter(
+        (t) => t.status === "open",
+      );
+      if (open.length > 0) {
+        try {
+          await this.ensureGatewayReady();
+          marks = await this.fetchMarksForOpenSymbols(open.map((t) => t.symbol));
+        } catch {
+          marks = undefined;
+        }
+      }
+    }
+
+    return this.jsonResult(sim.getSessionSummary(marks));
+  }
+
+  async simulationResetSession(): Promise<ToolHandlerResult> {
+    const sim = this.getTradeSimulator();
+    const session = sim.resetSession();
+    return this.jsonResult({
+      message: "Simulation session reset for today.",
+      session,
+    });
+  }
+
+  async simulationPerformanceHistory(
+    input: SimulationPerformanceHistoryInput,
+  ): Promise<ToolHandlerResult> {
+    const sim = this.getTradeSimulator();
+    return this.jsonResult(sim.getPerformanceHistory(input.limit ?? 500));
   }
 }

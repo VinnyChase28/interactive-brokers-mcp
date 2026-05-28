@@ -136,6 +136,11 @@ Thumbs.db
 *.tmp
 *.temp
 
+# Paper-trading simulation data (never commit journals or session files)
+simulations/
+**/trade-journal.jsonl
+**/session-*.json
+
 # Interactive Brokers specific
 ib-gateway/logs/
 *.jts

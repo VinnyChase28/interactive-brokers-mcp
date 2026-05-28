@@ -260,10 +260,22 @@ function IBMCP({ config: userConfig }: { config: z.infer<typeof configSchema> })
     port: mergedConfig.IB_GATEWAY_PORT,
   });
 
-  // Initialize gateway on first server creation and update client port
-  initializeGateway(ibClient).catch(error => {
-    Logger.error('Failed to initialize gateway:', error);
-  });
+  initializeGateway(ibClient)
+    .then(async () => {
+      try {
+        const ok = await ibClient.refreshSessionMaintenanceOnStartup();
+        if (ok) {
+          Logger.info('[TICKLE] Gateway session active; durable tickler ensured');
+        } else {
+          Logger.info('[TICKLE] Gateway not authenticated yet — use authenticate tool when needed');
+        }
+      } catch (error) {
+        Logger.warn('[TICKLE] Startup session maintenance check failed:', error);
+      }
+    })
+    .catch(error => {
+      Logger.error('Failed to initialize gateway:', error);
+    });
 
   Logger.info('Gateway starting...');
 
