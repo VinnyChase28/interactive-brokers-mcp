@@ -275,9 +275,12 @@ describe('IBClient', () => {
           data: [{ conid: 265598, symbol: 'AAPL' }],
         });
         
-        // Mock market data response
+        // IB snapshot: prime then retry
         mockClient.get.mockResolvedValueOnce({
-          data: [{ conid: 265598, price: 150.25 }],
+          data: [{ conid: 265598 }],
+        });
+        mockClient.get.mockResolvedValueOnce({
+          data: [{ conid: 265598, '31': 150.25, '84': 150.2, '86': 150.3 }],
         });
         
         const result = await client.getMarketData('AAPL');
@@ -285,7 +288,10 @@ describe('IBClient', () => {
         expect(mockClient.get).toHaveBeenCalledWith(
           expect.stringContaining('/iserver/secdef/search?symbol=AAPL')
         );
-        expect(result).toBeDefined();
+        expect(mockClient.get).toHaveBeenCalledWith(
+          expect.stringContaining('/iserver/marketdata/snapshot?conids=265598')
+        );
+        expect(result.quotes?.last).toBe(150.25);
       });
 
       it('should throw error if symbol not found', async () => {
@@ -297,7 +303,7 @@ describe('IBClient', () => {
         // The specific "Symbol ... not found" message should reach the caller
         // (not be swallowed by the generic "Failed to retrieve market data" catch)
         await expect(client.getMarketData('INVALID')).rejects.toThrow(
-          'Symbol INVALID not found'
+          'Symbol INVALID not found via secdef/search'
         );
       });
 
@@ -316,7 +322,10 @@ describe('IBClient', () => {
           data: [{ conid: 265598, symbol: 'AAPL' }],
         });
         mockClient.get.mockResolvedValueOnce({
-          data: [{ conid: 265598, price: 150.25 }],
+          data: [{ conid: 265598 }],
+        });
+        mockClient.get.mockResolvedValueOnce({
+          data: [{ conid: 265598, '31': 150.25 }],
         });
 
         await client.getMarketData('AAPL', 'NASDAQ');
@@ -333,7 +342,10 @@ describe('IBClient', () => {
           data: [{ conid: 265598, symbol: 'AAPL' }],
         });
         mockClient.get.mockResolvedValueOnce({
-          data: [{ conid: 265598, price: 150.25 }],
+          data: [{ conid: 265598 }],
+        });
+        mockClient.get.mockResolvedValueOnce({
+          data: [{ conid: 265598, '31': 150.25 }],
         });
 
         await client.getMarketData('AAPL', 'NYSE ARCA');
@@ -349,9 +361,43 @@ describe('IBClient', () => {
         mockClient.get.mockResolvedValueOnce({ data: [] });
 
         await expect(client.getMarketData('INVALID', 'NASDAQ')).rejects.toThrow(
-          'Symbol INVALID on NASDAQ not found'
+          'Symbol INVALID not found via secdef/search'
         );
       });
+
+      it('should auto-retry with exchange fallbacks when the first snapshot has no quotes', async () => {
+        const mockClient = vi.mocked(axios.create).mock.results[0].value;
+
+        mockClient.get.mockResolvedValueOnce({
+          data: [
+            {
+              conid: 756733,
+              symbol: 'SPY',
+              companyHeader: 'SS SPDR S&P 500 ETF TRUST-US - ARCA',
+              sections: [{ secType: 'CFD' }, { secType: 'STK' }],
+            },
+          ],
+        });
+        mockClient.get.mockResolvedValueOnce({ data: [{ conid: 756733 }] });
+        mockClient.get.mockResolvedValueOnce({ data: [{ conid: 756733 }] });
+
+        mockClient.get.mockResolvedValueOnce({
+          data: [{ conid: 756733, symbol: 'SPY', secType: 'STK' }],
+        });
+        mockClient.get.mockResolvedValueOnce({ data: [{ conid: 756733 }] });
+        mockClient.get.mockResolvedValueOnce({
+          data: [{ conid: 756733, '31': 752.8, '84': 752.7, '86': 752.9 }],
+        });
+
+        const result = await client.getMarketData('SPY');
+
+        expect(result.resolvedExchange).toBe('ARCA');
+        expect(result.exchangeFallbackAttempts).toContain('ARCA');
+        expect(result.quotes?.last).toBe(752.8);
+        expect(mockClient.get).toHaveBeenCalledWith(
+          expect.stringContaining('/iserver/secdef/search?symbol=SPY&name=ARCA'),
+        );
+      }, 20000);
     });
 
     describe('placeOrder', () => {

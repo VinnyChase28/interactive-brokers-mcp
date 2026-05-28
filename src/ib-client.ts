@@ -47,6 +47,136 @@ export class SymbolNotFoundError extends Error {
   }
 }
 
+const MARKET_DATA_SNAPSHOT_FIELDS = "31,70,71,82,83,84,85,86,87,88";
+const SNAPSHOT_PRIME_DELAY_MS = 1500;
+
+function formatIbApiError(error: unknown, context: string): string {
+  if (error instanceof SymbolNotFoundError) {
+    return error.message;
+  }
+  if (!error || typeof error !== "object") {
+    return `${context}: ${String(error)}`;
+  }
+  const err = error as {
+    message?: string;
+    response?: { status?: number; data?: unknown };
+  };
+  const status = err.response?.status;
+  const data = err.response?.data;
+  let detail = "";
+  if (data !== undefined && data !== null) {
+    detail =
+      typeof data === "string"
+        ? data
+        : JSON.stringify(data);
+  }
+  const statusPart = status ? ` (HTTP ${status})` : "";
+  const detailPart = detail ? ` — ${detail}` : "";
+  return `${context}: ${err.message || "request failed"}${statusPart}${detailPart}`;
+}
+
+function normalizeSnapshotRows(data: unknown): Record<string, unknown>[] {
+  if (Array.isArray(data)) {
+    return data.filter((row) => row && typeof row === "object") as Record<string, unknown>[];
+  }
+  if (data && typeof data === "object") {
+    return [data as Record<string, unknown>];
+  }
+  return [];
+}
+
+function snapshotRowHasQuotes(row: Record<string, unknown> | undefined): boolean {
+  if (!row) {
+    return false;
+  }
+  const quoteKeys = ["31", "84", "86", "83", "82", "last", "bid", "ask"];
+  return quoteKeys.some((key) => {
+    const value = row[key];
+    return value !== undefined && value !== null && value !== "";
+  });
+}
+
+function mergeSnapshotRow(
+  base: Record<string, unknown>,
+  overlay: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(overlay)) {
+    if (value !== undefined && value !== null && value !== "") {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
+function parseQuoteFields(row: Record<string, unknown>): Record<string, unknown> {
+  return {
+    last: row["31"],
+    change: row["82"],
+    changePercent: row["83"],
+    bid: row["84"],
+    askSize: row["85"],
+    ask: row["86"],
+    volume: row["87"],
+    bidSize: row["88"],
+    dayHigh: row["70"],
+    dayLow: row["71"],
+  };
+}
+
+const DEFAULT_EXCHANGE_FALLBACKS = ["NASDAQ", "ARCA", "NYSE", "AMEX", "SMART"] as const;
+
+function inferExchangeFromContract(contract: Record<string, unknown>): string | undefined {
+  const header = `${contract.companyHeader ?? ""} ${contract.description ?? ""}`.toUpperCase();
+  if (header.includes("NASDAQ")) {
+    return "NASDAQ";
+  }
+  if (header.includes("ARCA")) {
+    return "ARCA";
+  }
+  if (header.includes("NYSE")) {
+    return "NYSE";
+  }
+  if (header.includes("AMEX")) {
+    return "AMEX";
+  }
+  return undefined;
+}
+
+function scoreSecdefResult(row: Record<string, unknown>, symbol: string): number {
+  let score = 0;
+  const sym = symbol.toUpperCase();
+  if (String(row.symbol ?? "").toUpperCase() === sym) {
+    score += 20;
+  }
+  if (row.secType === "STK") {
+    score += 100;
+  }
+  const sections = Array.isArray(row.sections) ? row.sections : [];
+  if (sections.some((sec) => sec && typeof sec === "object" && (sec as { secType?: string }).secType === "STK")) {
+    score += 50;
+  }
+  const header = `${row.companyHeader ?? ""} ${row.description ?? ""}`.toUpperCase();
+  if (header.includes("NASDAQ") || header.includes("ARCA") || header.includes("NYSE")) {
+    score += 30;
+  }
+  if (header.includes("CFD") && row.secType !== "STK") {
+    score -= 25;
+  }
+  return score;
+}
+
+function selectBestSecdefResult(results: unknown[], symbol: string): Record<string, unknown> | null {
+  const rows = results.filter((row) => row && typeof row === "object") as Record<string, unknown>[];
+  if (rows.length === 0) {
+    return null;
+  }
+  const sorted = [...rows].sort(
+    (a, b) => scoreSecdefResult(b, symbol) - scoreSecdefResult(a, symbol),
+  );
+  return sorted[0];
+}
+
 export class IBClient {
   private client!: AxiosInstance;
   private baseUrl!: string;
@@ -673,51 +803,178 @@ export class IBClient {
     }
   }
 
+  private async searchContracts(symbol: string, exchange?: string): Promise<Record<string, unknown>[]> {
+    let searchUrl = `/iserver/secdef/search?symbol=${encodeURIComponent(symbol)}`;
+    if (exchange) {
+      searchUrl += `&name=${encodeURIComponent(exchange)}`;
+    }
+    const searchResponse = await this.client.get(searchUrl);
+    if (!searchResponse.data || searchResponse.data.length === 0) {
+      return [];
+    }
+    return searchResponse.data;
+  }
+
+  private async searchContract(symbol: string, exchange?: string): Promise<Record<string, unknown> | null> {
+    const rows = await this.searchContracts(symbol, exchange);
+    return selectBestSecdefResult(rows, symbol);
+  }
+
+  private async resolveContract(symbol: string, exchange?: string): Promise<{
+    contract: any;
+    resolvedExchange?: string;
+    searchAttempts: string[];
+  }> {
+    const searchAttempts: string[] = [];
+    const exchangeCandidates: (string | undefined)[] = [];
+
+    if (exchange?.trim()) {
+      const normalized = exchange.trim();
+      exchangeCandidates.push(normalized);
+      const upper = normalized.toUpperCase();
+      if (upper.includes("AMERICAN") || upper === "NYSEAMERICAN") {
+        exchangeCandidates.push("AMEX");
+      }
+    }
+    exchangeCandidates.push(undefined);
+
+    for (const candidate of exchangeCandidates) {
+      const label = candidate ?? "(any exchange)";
+      searchAttempts.push(label);
+      try {
+        const contract = await this.searchContract(symbol, candidate);
+        if (contract) {
+          return { contract, resolvedExchange: candidate, searchAttempts };
+        }
+      } catch (error) {
+        Logger.warn(
+          `[MARKET-DATA] secdef/search failed for ${symbol} on ${label}: ${formatIbApiError(error, "search")}`,
+        );
+      }
+    }
+
+    throw new SymbolNotFoundError(
+      `Symbol ${symbol} not found via secdef/search (tried: ${searchAttempts.join(", ")})`,
+    );
+  }
+
+  private async fetchMarketDataSnapshot(conid: number | string): Promise<Record<string, unknown>[]> {
+    const snapshotUrl = `/iserver/marketdata/snapshot?conids=${conid}&fields=${MARKET_DATA_SNAPSHOT_FIELDS}`;
+
+    const prime = await this.client.get(snapshotUrl);
+    let rows = normalizeSnapshotRows(prime.data);
+
+    await new Promise((resolve) => setTimeout(resolve, SNAPSHOT_PRIME_DELAY_MS));
+
+    const followUp = await this.client.get(snapshotUrl);
+    const followUpRows = normalizeSnapshotRows(followUp.data);
+
+    if (followUpRows.length === 0) {
+      return rows;
+    }
+    if (rows.length === 0) {
+      return followUpRows;
+    }
+
+    const merged = mergeSnapshotRow(rows[0], followUpRows[0]);
+    return [merged, ...followUpRows.slice(1)];
+  }
+
   async getMarketData(symbol: string, exchange?: string): Promise<any> {
     try {
-      // First, get the contract ID for the symbol, optionally filtered by exchange
-      let searchUrl = `/iserver/secdef/search?symbol=${encodeURIComponent(symbol)}`;
-      if (exchange) {
-        searchUrl += `&name=${encodeURIComponent(exchange)}`;
-      }
-      const searchResponse = await this.client.get(searchUrl);
-
-      if (!searchResponse.data || searchResponse.data.length === 0) {
-        throw new SymbolNotFoundError(`Symbol ${symbol}${exchange ? ' on ' + exchange : ''} not found`);
-      }
-
-      const contract = searchResponse.data[0];
-      const conid = contract.conid;
-
-      // Get market data snapshot
-      // Using corrected field IDs based on IB Client Portal API documentation:
-      // 31=Last Price, 70=Day High, 71=Day Low, 82=Change, 83=Change%, 
-      // 84=Bid, 85=Ask Size, 86=Ask, 87=Volume, 88=Bid Size
-      const response = await this.client.get(
-        `/iserver/marketdata/snapshot?conids=${conid}&fields=31,70,71,82,83,84,85,86,87,88`
+      let { contract, resolvedExchange, searchAttempts } = await this.resolveContract(
+        symbol,
+        exchange,
       );
 
-      return {
-        symbol: symbol,
-        contract: contract,
-        marketData: response.data
+      let marketDataRows = await this.fetchMarketDataSnapshot(contract.conid);
+      let primaryRow = marketDataRows[0];
+      let hasQuotes = snapshotRowHasQuotes(primaryRow);
+      const exchangeFallbackAttempts: string[] = [];
+
+      const userExchange = exchange?.trim();
+      if (!hasQuotes && !userExchange) {
+        const fallbackExchanges: string[] = [];
+        const inferred = inferExchangeFromContract(contract);
+        if (inferred) {
+          fallbackExchanges.push(inferred);
+        }
+        for (const ex of DEFAULT_EXCHANGE_FALLBACKS) {
+          if (!fallbackExchanges.includes(ex)) {
+            fallbackExchanges.push(ex);
+          }
+        }
+
+        for (const ex of fallbackExchanges) {
+          if (resolvedExchange === ex) {
+            continue;
+          }
+          exchangeFallbackAttempts.push(ex);
+          try {
+            const retry = await this.resolveContract(symbol, ex);
+            const rows = await this.fetchMarketDataSnapshot(retry.contract.conid);
+            if (snapshotRowHasQuotes(rows[0])) {
+              contract = retry.contract;
+              resolvedExchange = retry.resolvedExchange;
+              searchAttempts = [...searchAttempts, ...retry.searchAttempts];
+              marketDataRows = rows;
+              primaryRow = rows[0];
+              hasQuotes = true;
+              break;
+            }
+          } catch (retryError) {
+            if (retryError instanceof SymbolNotFoundError) {
+              continue;
+            }
+            Logger.warn(
+              `[MARKET-DATA] Exchange fallback ${ex} for ${symbol}: ${formatIbApiError(retryError, "fallback")}`,
+            );
+          }
+        }
+      }
+
+      const quotes = primaryRow ? parseQuoteFields(primaryRow) : {};
+      const usedExchangeFallback = exchangeFallbackAttempts.length > 0 && hasQuotes;
+
+      const result: Record<string, unknown> = {
+        symbol,
+        contract,
+        resolvedExchange: resolvedExchange ?? null,
+        searchAttempts,
+        exchangeFallbackAttempts,
+        marketData: marketDataRows,
+        quotes,
+        snapshotNote: hasQuotes
+          ? usedExchangeFallback
+            ? `Quote fields returned after exchange fallback (${resolvedExchange ?? "unknown"}).`
+            : "Quote fields returned after IB snapshot prime + retry."
+          : "No quote fields after prime + retry — check IB market data subscriptions or delayed data settings.",
       };
+
+      if (!hasQuotes) {
+        result.hint =
+          "Enable US equity market data (or delayed data) for your IB username in Account Management, then retry.";
+      }
+
+      return result;
     } catch (error) {
       Logger.error("Failed to get market data:", error);
 
-      // Check if this is likely an authentication error
       if (this.isAuthenticationError(error)) {
-        const authError = new Error(`Authentication required to retrieve market data for ${symbol}. Please authenticate with Interactive Brokers first.`);
+        const authError = new Error(
+          `Authentication required to retrieve market data for ${symbol}. Please authenticate with Interactive Brokers first.`,
+        );
         (authError as any).isAuthError = true;
         throw authError;
       }
 
-      // Preserve the specific "Symbol ... not found" message for callers
       if (error instanceof SymbolNotFoundError) {
         throw error;
       }
 
-      throw new Error(`Failed to retrieve market data for ${symbol}`);
+      throw new Error(
+        formatIbApiError(error, `Failed to retrieve market data for ${symbol}`),
+      );
     }
   }
 
